@@ -6,7 +6,9 @@ AVISO: dados e rótulos artificiais. Este projecto não é um dispositivo médic
 e não deve ser utilizado para diagnóstico ou decisões clínicas.
 """
 
+import hashlib
 import json
+import platform
 
 import numpy as np
 import pandas as pd
@@ -56,6 +58,19 @@ NORMALIZACOES = [
 ]
 GRUPOS_FEAT = ["Estatísticas temporais", "Ritmo (picos R)", "Espectrais"]
 
+METODO_PROM = "Prominência (scipy find_peaks)"
+METODO_PT = "Pan–Tompkins simplificado"
+METODOS_PICOS = [METODO_PROM, METODO_PT]
+LIMIAR_PT = 0.20  # fracção do máximo do sinal integrado (Pan–Tompkins simplificado)
+DESCRICAO_PICOS = {
+    METODO_PROM: ("Máximos locais com proeminência ≥ 35 % da amplitude pico a pico da janela "
+                  "e distância mínima de 250 ms (scipy.signal.find_peaks)."),
+    METODO_PT: ("Passa-banda 5–15 Hz → derivada → quadrado → integração em janela móvel de 150 ms "
+                f"→ limiar fixo de {int(LIMIAR_PT * 100)} % do máximo → refinamento do pico R no sinal. "
+                "Versão simplificada (offline, sem limiares adaptativos) do algoritmo de "
+                "Pan e Tompkins (1985)."),
+}
+
 # Valores por omissão de TODOS os parâmetros (cada um vive na sua aba)
 DEFAULTS = dict(
     n_pessoas=60, prevalencia=0.5, variab_ganho=0.30, semente=20261026,
@@ -70,6 +85,7 @@ DEFAULTS = dict(
     n_estimators=150, max_depth=0, class_weight="balanced",
     limiar=0.50, usar_limiar_val=False, sens_alvo=0.90, custo_fn=5,
     n_boot=300,
+    metodo_picos=METODO_PROM, tol_ms=50,
 )
 
 
@@ -92,7 +108,12 @@ def fmt(v, casas=3):
 # ---------------------------------------------------------------------
 def gerar_registo(rotulo, rng, fs, duracao, ruido, deriva, rede,
                   n_art, amp_art, ganho):
-    """ECG artificial de um doente: ritmo, ruído, deriva, 50 Hz e artefactos."""
+    """ECG artificial de um doente: ritmo, ruído, deriva, 50 Hz e artefactos.
+
+    Devolve também os instantes reais dos batimentos (referência para validar a
+    detecção dos picos R). Isto não consome números aleatórios: os dados gerados
+    com uma dada semente são exactamente os mesmos da versão anterior.
+    """
     t = np.arange(int(fs * duracao)) / fs
     hr = rng.uniform(58, 92) if rotulo == 0 else rng.uniform(85, 135)
     intervalo = 60.0 / hr
@@ -129,7 +150,7 @@ def gerar_registo(rotulo, rng, fs, duracao, ruido, deriva, rede,
         f_art = rng.uniform(1, 5)
         sinal[i:i + n] += (amp_art * np.hanning(n)
                            * np.sin(2 * np.pi * f_art * tau + rng.uniform(0, 2 * np.pi)))
-    return t, sinal
+    return t, sinal, np.asarray(batimentos, dtype=float)
 
 
 # ---------------------------------------------------------------------
@@ -167,9 +188,36 @@ def segmentar(x, fs, janela_s, sobreposicao):
 
 
 # ---------------------------------------------------------------------
+# DETECÇÃO DOS PICOS R
+# ---------------------------------------------------------------------
+def _pan_tompkins(x, fs):
+    """Pan–Tompkins simplificado: 5–15 Hz, derivada, quadrado, integração, limiar."""
+    sos = butter(2, [5, 15], btype="bandpass", fs=fs, output="sos")
+    y = sosfiltfilt(sos, x)
+    d = np.gradient(y) * fs
+    n_mov = max(1, int(round(0.150 * fs)))
+    integ = np.convolve(d ** 2, np.ones(n_mov) / n_mov, mode="same")
+    cand, _ = find_peaks(integ, height=LIMIAR_PT * np.max(integ),
+                         distance=max(1, int(0.25 * fs)))
+    r = max(1, int(round(0.10 * fs)))
+    picos = {max(0, int(c) - r) + int(np.argmax(x[max(0, int(c) - r):int(c) + r + 1]))
+             for c in cand}
+    return np.array(sorted(picos), dtype=int)
+
+
+def detectar_picos(x, fs, metodo=METODO_PROM):
+    """Índices dos picos R de um segmento. Invariante a Z-score e Min-Max."""
+    if metodo == METODO_PT:
+        return _pan_tompkins(x, fs)
+    picos, _ = find_peaks(x, prominence=0.35 * np.ptp(x),
+                          distance=max(1, int(0.25 * fs)))
+    return picos
+
+
+# ---------------------------------------------------------------------
 # CARACTERÍSTICAS
 # ---------------------------------------------------------------------
-def extrair_caracteristicas(x, fs, grupos):
+def extrair_caracteristicas(x, fs, grupos, metodo_picos=METODO_PROM):
     f = {}
     if "Estatísticas temporais" in grupos:
         f["Média"] = float(np.mean(x))
@@ -178,9 +226,7 @@ def extrair_caracteristicas(x, fs, grupos):
         f["RMS"] = float(np.sqrt(np.mean(x ** 2)))
         f["Energia média"] = float(np.mean(x ** 2))
     if "Ritmo (picos R)" in grupos:
-        amp = np.ptp(x)
-        picos, _ = find_peaks(x, prominence=0.35 * amp,
-                              distance=max(1, int(0.25 * fs)))
+        picos = detectar_picos(x, fs, metodo_picos)
         rr = np.diff(picos) / fs
         f["Nº de picos R"] = float(len(picos))
         f["FC estimada (bpm)"] = float(60 / np.mean(rr)) if len(rr) > 0 else 0.0
@@ -206,35 +252,37 @@ def extrair_caracteristicas(x, fs, grupos):
 @st.cache_data(show_spinner="A gerar e processar os sinais...")
 def criar_dataset(n_pessoas, prevalencia, duracao, fs, semente, ruido, deriva,
                   rede, n_art, amp_art, variab_ganho, low, high, ordem, notch,
-                  janela_s, sobreposicao, normalizacao, grupos):
+                  janela_s, sobreposicao, normalizacao, grupos,
+                  metodo_picos=METODO_PROM):
     rng = np.random.default_rng(semente)
     n_b = int(np.clip(round(n_pessoas * prevalencia), 4, n_pessoas - 4))
     rotulos = np.array([1] * n_b + [0] * (n_pessoas - n_b))
     rng.shuffle(rotulos)
 
-    registos, exemplos = [], {}
+    registos, exemplos, todos = [], {}, {}
     contagem = {0: 0, 1: 0}
 
     for i, rotulo in enumerate(rotulos):
         pid = f"P{i + 1:03d}"
         ganho = float(rng.lognormal(0, variab_ganho))
-        t, bruto = gerar_registo(int(rotulo), rng, fs, duracao, ruido, deriva,
-                                 rede, n_art, amp_art, ganho)
+        t, bruto, bats = gerar_registo(int(rotulo), rng, fs, duracao, ruido, deriva,
+                                       rede, n_art, amp_art, ganho)
         filtrado = filtrar_ecg(bruto, fs, low, high, ordem, notch)
         registo_norm = normalizar_registo(filtrado, normalizacao)
+        todos[pid] = dict(filtrado=filtrado, bats=bats, classe=int(rotulo))
 
         if contagem[int(rotulo)] < 4:  # guarda 4 exemplos de cada classe
-            exemplos[pid] = dict(t=t, bruto=bruto, filtrado=filtrado,
+            exemplos[pid] = dict(t=t, bruto=bruto, filtrado=filtrado, bats=bats,
                                  classe=int(rotulo), ganho=ganho)
             contagem[int(rotulo)] += 1
 
         for j, janela in enumerate(segmentar(registo_norm, fs, janela_s, sobreposicao)):
             x = normalizar_janela(janela, normalizacao)
-            linha = extrair_caracteristicas(x, fs, grupos)
+            linha = extrair_caracteristicas(x, fs, grupos, metodo_picos)
             linha.update(classe=int(rotulo), pessoa=pid, janela=j + 1)
             registos.append(linha)
 
-    return pd.DataFrame(registos), dict(sorted(exemplos.items()))
+    return pd.DataFrame(registos), dict(sorted(exemplos.items())), todos
 
 
 # ---------------------------------------------------------------------
@@ -350,6 +398,141 @@ def ic_bootstrap(y, p, pessoas, limiar, n_boot, semente):
 
 
 # ---------------------------------------------------------------------
+# VALIDAÇÃO DA DETECÇÃO DOS PICOS R (contra os instantes reais do gerador)
+# ---------------------------------------------------------------------
+def comparar_picos(verdadeiros, detectados, tol):
+    """Emparelhamento 1 para 1 (o mais próximo dentro de 'tol' s).
+
+    Ambos os vectores devem estar ordenados no tempo. Devolve VP, FP, FN, os
+    erros temporais (detectado − real, em s) e as máscaras dos emparelhados.
+    """
+    ver = np.asarray(verdadeiros, dtype=float)
+    det = np.asarray(detectados, dtype=float)
+    det_ok = np.zeros(len(det), dtype=bool)
+    ver_ok = np.zeros(len(ver), dtype=bool)
+    erros = []
+    for i, v in enumerate(ver):
+        if len(det) == 0:
+            break
+        d = np.abs(det - v)
+        d[det_ok] = np.inf
+        k = int(np.argmin(d))
+        if d[k] <= tol:
+            det_ok[k], ver_ok[i] = True, True
+            erros.append(det[k] - v)
+    vp = int(ver_ok.sum())
+    return dict(tp=vp, fp=len(det) - vp, fn=len(ver) - vp,
+                erros=np.array(erros, dtype=float), det_ok=det_ok, ver_ok=ver_ok)
+
+
+def deteccao_registo(x, bats, fs, janela_s, metodo, tol_s):
+    """Detecta janela a janela (como na extracção de características) e compara.
+
+    Só entram janelas completas, sem sobreposição. Batimentos e detecções a menos
+    de 'tol_s' das extremidades da janela são ignorados: o detector não os pode
+    confirmar e contá-los distorceria os erros.
+    """
+    n = int(round(janela_s * fs))
+    det, ver, rr_d, rr_v, fc_erros = [], [], [], [], []
+    for i in range(0, len(x) - n + 1, n):
+        t0, t1 = i / fs + tol_s, (i + n) / fs - tol_s
+        td = (i + detectar_picos(x[i:i + n], fs, metodo)) / fs
+        td = td[(td >= t0) & (td < t1)]
+        tv = bats[(bats >= t0) & (bats < t1)]
+        det.append(td)
+        ver.append(tv)
+        if len(td) > 1:
+            rr_d.append((td[1:], np.diff(td)))
+        if len(tv) > 1:
+            rr_v.append((tv[1:], np.diff(tv)))
+        if len(td) > 1 and len(tv) > 1:
+            fc_erros.append(abs(60 / np.mean(np.diff(td)) - 60 / np.mean(np.diff(tv))))
+    cat = lambda L: np.concatenate(L) if L else np.array([])
+    det, ver = cat(det), cat(ver)
+    res = comparar_picos(ver, det, tol_s)
+    res.update(det=det, ver=ver,
+               rr_det_t=cat([a for a, _ in rr_d]), rr_det=cat([b for _, b in rr_d]),
+               rr_ver_t=cat([a for a, _ in rr_v]), rr_ver=cat([b for _, b in rr_v]),
+               erro_fc=float(np.mean(fc_erros)) if fc_erros else float("nan"))
+    return res
+
+
+def indicadores_picos(vp, fp, fn):
+    div = lambda a, b: a / b if b else float("nan")
+    sens, vpp = div(vp, vp + fn), div(vp, vp + fp)
+    f1 = (div(2 * sens * vpp, sens + vpp)
+          if not (np.isnan(sens) or np.isnan(vpp)) else float("nan"))
+    return sens, vpp, f1
+
+
+def avaliar_picos(todos, fs, janela_s, metodo, tol_s):
+    """Tabela por doente (VP, FP, FN, erros) e vector de erros temporais (s)."""
+    linhas, erros = [], []
+    for pid, r in todos.items():
+        d = deteccao_registo(r["filtrado"], r["bats"], fs, janela_s, metodo, tol_s)
+        erros.append(d["erros"])
+        linhas.append(dict(
+            pessoa=pid, classe=r["classe"], batimentos=len(d["ver"]),
+            VP=d["tp"], FP=d["fp"], FN=d["fn"],
+            erro_abs_ms=(1000 * float(np.mean(np.abs(d["erros"])))
+                         if len(d["erros"]) else float("nan")),
+            erro_fc_bpm=d["erro_fc"]))
+    return pd.DataFrame(linhas), (np.concatenate(erros) if erros else np.array([]))
+
+
+@st.cache_data(show_spinner="A testar a robustez do detector...")
+def robustez(variavel, valores, fs, duracao, janela_s, metodo, tol_s, semente,
+             ruido, deriva, rede, n_art, amp_art, low, high, ordem, notch):
+    """Sensibilidade e VPP do detector quando o ruído (ou os artefactos) aumenta.
+
+    Usa sempre os mesmos 12 doentes sintéticos; só muda a variável testada.
+    """
+    saida = []
+    for v in valores:
+        rng = np.random.default_rng(semente)
+        todos_r = {}
+        for k in range(12):
+            rot = k % 2
+            _, bruto, bats = gerar_registo(
+                rot, rng, fs, duracao, v if variavel == "ruido" else ruido,
+                deriva, rede, n_art, v if variavel == "amp_art" else amp_art, 1.0)
+            todos_r[k] = dict(filtrado=filtrar_ecg(bruto, fs, low, high, ordem, notch),
+                              bats=bats, classe=rot)
+        tab, _ = avaliar_picos(todos_r, fs, janela_s, metodo, tol_s)
+        sens, vpp, _ = indicadores_picos(int(tab["VP"].sum()), int(tab["FP"].sum()),
+                                         int(tab["FN"].sum()))
+        saida.append((float(v), sens, vpp))
+    return saida
+
+
+# ---------------------------------------------------------------------
+# REPRODUTIBILIDADE
+# ---------------------------------------------------------------------
+def versoes():
+    import matplotlib
+    import scipy
+    import sklearn
+    return {
+        "Python": platform.python_version(),
+        "numpy": np.__version__,
+        "pandas": pd.__version__,
+        "scipy": scipy.__version__,
+        "scikit-learn": sklearn.__version__,
+        "matplotlib": matplotlib.__version__,
+        "streamlit": str(getattr(st, "__version__", "?")),
+    }
+
+
+def impressao(valores, casas=5):
+    """Impressão digital (SHA-256 abreviado) de uma tabela/vector numérico.
+
+    Duas execuções com a mesma impressão digital produziram os mesmos números.
+    """
+    a = np.round(np.asarray(valores, dtype=float), casas) + 0.0  # +0.0: -0.0 → 0.0
+    return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------------
 # CABEÇALHO
 # ---------------------------------------------------------------------
 c_tit, c_btn = st.columns([5, 1])
@@ -370,12 +553,13 @@ st.warning(
 grupos_sel = tuple(P("grupos_feat")) or (GRUPOS_FEAT[0],)
 semente = int(P("semente"))
 
-df, exemplos = criar_dataset(
+df, exemplos, todos = criar_dataset(
     int(P("n_pessoas")), float(P("prevalencia")), int(P("duracao")), int(P("fs")),
     semente, float(P("ruido")), float(P("deriva")), float(P("rede")),
     int(P("n_art")), float(P("amp_art")), float(P("variab_ganho")),
     float(P("low")), float(P("high")), int(P("ordem")), bool(P("notch")),
     float(P("janela_s")), float(P("sobreposicao")), P("normalizacao"), grupos_sel,
+    str(P("metodo_picos")),
 )
 colunas = [c for c in df.columns if c not in ("classe", "pessoa", "janela")]
 y_all = df["classe"].to_numpy()
@@ -391,6 +575,8 @@ except ValueError as erro:
 R = treinar(df, tuple(colunas), idx_tr, idx_va, idx_te,
             int(P("n_estimators")), int(P("max_depth")), P("class_weight"), semente)
 y_tr, y_va, y_te = y_all[idx_tr], y_all[idx_va], y_all[idx_te]
+fp_dados = impressao(df[colunas].to_numpy())
+fp_prev = impressao(R["p_te"])
 pes_te = df["pessoa"].to_numpy()[idx_te]
 
 limiar = float(P("limiar"))
@@ -408,11 +594,11 @@ fs = int(P("fs"))
 # ---------------------------------------------------------------------
 # ABAS
 # ---------------------------------------------------------------------
-(t_resumo, t_coorte, t_amostr, t_ruido, t_filtro, t_seg, t_tf, t_feat,
+(t_resumo, t_coorte, t_amostr, t_ruido, t_filtro, t_seg, t_tf, t_picos, t_feat,
  t_div, t_modelo, t_metr, t_inc, t_exp) = st.tabs([
     "📋 Resumo", "👥 Coorte e classes", "📡 Amostragem", "🔊 Ruído e artefactos",
     "🎛️ Filtragem", "✂️ Segmentação e normalização", "〰️ Tempo-frequência",
-    "🧮 Características", "🔀 Divisão e fuga de dados", "🧠 Modelo",
+    "🎯 Picos R", "🧮 Características", "🔀 Divisão e fuga de dados", "🧠 Modelo",
     "📊 Métricas e erros clínicos", "🎲 Incerteza e limites", "⬇️ Exportar",
 ])
 
@@ -436,6 +622,7 @@ with t_resumo:
 | Filtragem | 🎛️ Filtragem |
 | Segmentação e normalização | ✂️ Segmentação e normalização |
 | Representação temporal e tempo-frequência | 〰️ Tempo-frequência |
+| Detecção dos picos R e sua validação | 🎯 Picos R |
 | Características e aprendizagem automática | 🧮 Características · 🧠 Modelo |
 | Separação por doente, fuga de dados, treino/validação/teste | 🔀 Divisão e fuga de dados |
 | Métricas, desequilíbrio de classes | 👥 Coorte e classes · 📊 Métricas |
@@ -450,6 +637,25 @@ with t_resumo:
         c.metric(k, fmt(v))
     st.caption(f"Limiar de decisão actual: {limiar:.2f}. "
                "Cada parâmetro é alterado na aba correspondente.")
+    st.caption(f"Acertos no teste: {tn + tp} de {len(y_te)} janelas "
+               f"(VP={tp}, VN={tn}, FP={fp}, FN={fn}; classe positiva = Padrão B).")
+
+    with st.expander("🔁 Reprodutibilidade desta execução"):
+        st.markdown(
+            "Para comparar duas execuções (por exemplo, o computador do grupo e o do "
+            "docente), compare a semente, as versões e as impressões digitais. "
+            "Se a impressão digital dos **dados** coincide mas a das **previsões** "
+            "não, a diferença está no modelo (versão do scikit-learn); se já a dos "
+            "dados difere, está na geração ou na filtragem (numpy/scipy)."
+        )
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Semente", semente)
+        r2.metric("Impressão digital dos dados", fp_dados)
+        r3.metric("Impressão digital das previsões", fp_prev)
+        st.dataframe(pd.DataFrame({"Componente": list(versoes().keys()),
+                                   "Versão": list(versoes().values())}),
+                     hide_index=True)
+        st.caption("Estes valores também são gravados no ficheiro JSON da aba Exportar.")
 
 # ----------------------------- COORTE --------------------------------
 with t_coorte:
@@ -582,6 +788,45 @@ with t_filtro:
     st.caption("O filtro é aplicado ao registo completo antes de segmentar, "
                "o que evita efeitos de borda em cada janela.")
 
+    st.markdown("#### O notch de 50 Hz traz benefício adicional?")
+    f_lo, f_hi, f_ord = float(P("low")), float(P("high")), int(P("ordem"))
+    so_pb = filtrar_ecg(ex["bruto"], fs, f_lo, f_hi, f_ord, False)
+    com_nt = filtrar_ecg(ex["bruto"], fs, f_lo, f_hi, f_ord, True)
+
+    def psd_nt(sig):
+        return welch(sig, fs=fs, nperseg=min(len(sig), 1024))
+
+    def pot_50(sig):
+        f_, p_ = psd_nt(sig)
+        m_ = (f_ >= 49) & (f_ <= 51)
+        return float(np.sum(p_[m_]) * (f_[1] - f_[0]))
+
+    rms_nt = lambda s: float(np.sqrt(np.mean(s ** 2)))
+    n1, n2, n3, n4 = st.columns(4)
+    n1.metric("Potência 49–51 Hz (bruto)", f"{pot_50(ex['bruto']):.2e}")
+    n2.metric("Só passa-banda", f"{pot_50(so_pb):.2e}")
+    n3.metric("Passa-banda + notch", f"{pot_50(com_nt):.2e}")
+    n4.metric("Variação do RMS com o notch",
+              f"{100 * (rms_nt(com_nt) - rms_nt(so_pb)) / rms_nt(so_pb):+.2f} %")
+    fig, ax = plt.subplots(figsize=(12, 3.2))
+    for sig, rot in [(ex["bruto"], "Bruto"), (so_pb, "Só passa-banda"),
+                     (com_nt, "Passa-banda + notch")]:
+        f_, p_ = psd_nt(sig)
+        ax.semilogy(f_, p_, lw=1.0, label=rot)
+    ax.set_xlim(30, min(60, fs / 2))
+    ax.set_xlabel("Frequência (Hz)")
+    ax.set_ylabel("Densidade espectral")
+    ax.set_title("Espectro à volta de 50 Hz")
+    ax.grid(alpha=0.25)
+    ax.legend()
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    st.caption("Com corte superior de 40 Hz o passa-banda já atenua muito os 50 Hz; "
+               "aumente o corte superior (por exemplo, para 80 Hz) e compare com e "
+               "sem notch. O notch só se justifica se reduzir a potência residual "
+               "sem alterar de forma relevante o RMS (morfologia).")
+
 # ----------------------------- SEGMENTAÇÃO ---------------------------
 with t_seg:
     st.subheader("Segmentação e normalização")
@@ -668,6 +913,126 @@ with t_tf:
     st.caption("Janelas maiores dão melhor resolução em frequência e pior resolução no tempo; "
                "janelas menores fazem o inverso.")
 
+# ----------------------------- PICOS R -------------------------------
+with t_picos:
+    st.subheader("Detecção dos picos R e validação")
+    a, b = st.columns(2)
+    a.selectbox("Algoritmo de detecção", METODOS_PICOS,
+                METODOS_PICOS.index(DEFAULTS["metodo_picos"]), key="metodo_picos")
+    b.slider("Tolerância de emparelhamento (ms)", 20, 100, DEFAULTS["tol_ms"],
+             step=10, key="tol_ms")
+    metodo_p, tol_p = str(P("metodo_picos")), float(P("tol_ms")) / 1000
+    janela_p = float(P("janela_s"))
+    st.caption(DESCRICAO_PICOS[metodo_p])
+    st.caption("Como os sinais são sintéticos, o gerador conhece os instantes exactos dos "
+               "batimentos. Uma detecção é correcta (VP) se estiver a menos da tolerância "
+               "de um batimento real; é falso positivo (FP) se não corresponder a nenhum; "
+               "um batimento real sem detecção é falso negativo (FN).")
+
+    tab_p, erros_p = avaliar_picos(todos, fs, janela_p, metodo_p, tol_p)
+    p_vp, p_fp, p_fn = (int(tab_p[c].sum()) for c in ("VP", "FP", "FN"))
+    sens_p, vpp_p, f1_p = indicadores_picos(p_vp, p_fp, p_fn)
+    e_med = 1000 * float(np.mean(erros_p)) if len(erros_p) else float("nan")
+    e_dp = 1000 * float(np.std(erros_p)) if len(erros_p) else float("nan")
+    e_abs = 1000 * float(np.mean(np.abs(erros_p))) if len(erros_p) else float("nan")
+    q1, q2, q3, q4, q5 = st.columns(5)
+    q1.metric("Sensibilidade", fmt(sens_p))
+    q2.metric("Valor preditivo positivo", fmt(vpp_p))
+    q3.metric("F1-score", fmt(f1_p))
+    q4.metric("Erro temporal (ms)", f"{fmt(e_med, 1)} ± {fmt(e_dp, 1)}")
+    q5.metric("Erro absoluto médio (ms)", fmt(e_abs, 1))
+    st.caption(f"{p_vp + p_fn} batimentos de referência em {len(tab_p)} doentes: "
+               f"VP={p_vp}, FP={p_fp}, FN={p_fn}. Só se avaliam janelas completas "
+               f"de {janela_p:g} s, sem contar {int(tol_p * 1000)} ms junto às extremidades.")
+
+    por_classe = tab_p.groupby("classe").agg(
+        Doentes=("pessoa", "count"), Batimentos=("batimentos", "sum"),
+        VP=("VP", "sum"), FP=("FP", "sum"), FN=("FN", "sum"),
+        Erro_abs_ms=("erro_abs_ms", "mean"), Erro_FC_bpm=("erro_fc_bpm", "mean"),
+    ).reindex([0, 1])
+    por_classe.insert(5, "Sensibilidade", por_classe["VP"] / (por_classe["VP"] + por_classe["FN"]))
+    por_classe.insert(6, "VPP", por_classe["VP"] / (por_classe["VP"] + por_classe["FP"]))
+    por_classe.index = NOMES_CLASSES
+    st.markdown("**Resultados por classe** (Erro_FC_bpm: erro médio absoluto da FC por janela)")
+    st.dataframe(por_classe.round(3))
+
+    d_ex = deteccao_registo(ex["filtrado"], ex["bats"], fs, janela_p, metodo_p, tol_p)
+    max_trecho = max(0, int(P("duracao")) - 8)
+    if st.session_state.get("picos_trecho", 0) > max_trecho:  # duração do registo diminuiu
+        st.session_state["picos_trecho"] = max_trecho
+    st.slider("Início do trecho mostrado (s)", 0, max_trecho, 0, key="picos_trecho")
+    ini = float(st.session_state.get("picos_trecho", 0))
+    fim = ini + 8
+    t_ex, sig = ex["t"], ex["filtrado"]
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 6.2),
+                                   gridspec_kw=dict(height_ratios=[3, 2]))
+    mm = (t_ex >= ini) & (t_ex < fim)
+    ax1.plot(t_ex[mm], sig[mm], lw=0.8, color="0.3")
+    ax1.plot([], [], ":", color="C2", label="Instante real (gerador)")
+    for v in d_ex["ver"][(d_ex["ver"] >= ini) & (d_ex["ver"] < fim)]:
+        ax1.axvline(v, color="C2", ls=":", lw=0.9)
+    sel = (d_ex["det"] >= ini) & (d_ex["det"] < fim)
+    ok = d_ex["det_ok"]
+    ax1.plot(d_ex["det"][sel & ok], np.interp(d_ex["det"][sel & ok], t_ex, sig),
+             "v", color="C2", label="Detecção correcta (VP)")
+    ax1.plot(d_ex["det"][sel & ~ok], np.interp(d_ex["det"][sel & ~ok], t_ex, sig),
+             "x", color="C3", ms=9, mew=2, label="Falso positivo (FP)")
+    fn_t = d_ex["ver"][~d_ex["ver_ok"]]
+    fn_t = fn_t[(fn_t >= ini) & (fn_t < fim)]
+    ax1.plot(fn_t, np.interp(fn_t, t_ex, sig), "o", mfc="none", color="C1",
+             ms=11, mew=2, label="Batimento falhado (FN)")
+    ax1.set_xlim(ini, fim)
+    y_min, y_max = float(sig[mm].min()), float(sig[mm].max())
+    ax1.set_ylim(y_min - 0.05 * (y_max - y_min), y_max + 0.30 * (y_max - y_min))  # espaço para a legenda
+    ax1.set_ylabel("Amplitude (u.a.)")
+    ax1.set_title(f"Picos R em {pid_ex} ({NOMES_CLASSES[ex['classe']]}): "
+                  f"VP={d_ex['tp']}, FP={d_ex['fp']}, FN={d_ex['fn']} no registo")
+    ax1.legend(fontsize=8, ncol=4, loc="upper right")
+    ax1.grid(alpha=0.25)
+    ax2.plot(d_ex["rr_ver_t"], d_ex["rr_ver"], "-o", ms=3, color="0.6", label="RR real")
+    ax2.plot(d_ex["rr_det_t"], d_ex["rr_det"], "o", ms=4, color="C0", label="RR detectado")
+    ax2.set_xlabel("Tempo (s)")
+    ax2.set_ylabel("Intervalo RR (s)")
+    ax2.set_title("Intervalos RR (registo completo)")
+    ax2.legend(fontsize=8)
+    ax2.grid(alpha=0.25)
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    st.caption("Um batimento falhado (FN) cria um intervalo RR com cerca do dobro do valor; "
+               "um falso positivo parte um intervalo em dois mais curtos. Ambos alteram a "
+               "FC, a SDRR e a RMSSD usadas pelo classificador.")
+
+    with st.expander("Resultados por doente"):
+        st.dataframe(tab_p.round(3), hide_index=True)
+
+    with st.expander("⚠️ Robustez: o que acontece quando o sinal piora?"):
+        st.radio("Variável a aumentar", ["ruido", "amp_art"], key="rob_var",
+                 format_func=lambda v: {"ruido": "Ruído aleatório (desvio padrão)",
+                                        "amp_art": "Amplitude dos artefactos de movimento"}[v])
+        if st.checkbox("Executar o teste (12 doentes sintéticos, 6 níveis)", key="rob_run"):
+            var_r = st.session_state.get("rob_var", "ruido")
+            niveis = (tuple(np.linspace(0.0, 0.20, 6).round(3)) if var_r == "ruido"
+                      else tuple(np.linspace(0.1, 1.5, 6).round(2)))
+            res_r = robustez(var_r, niveis, fs, int(P("duracao")), janela_p, metodo_p,
+                             tol_p, semente, float(P("ruido")), float(P("deriva")),
+                             float(P("rede")), int(P("n_art")), float(P("amp_art")),
+                             float(P("low")), float(P("high")), int(P("ordem")),
+                             bool(P("notch")))
+            fig, ax = plt.subplots(figsize=(7, 3.4))
+            ax.plot([r[0] for r in res_r], [r[1] for r in res_r], "-o", label="Sensibilidade")
+            ax.plot([r[0] for r in res_r], [r[2] for r in res_r], "-s", label="VPP")
+            ax.set_ylim(0, 1.05)
+            ax.set_xlabel("Ruído (desvio padrão)" if var_r == "ruido" else "Amplitude dos artefactos")
+            ax.set_ylabel("Detecção dos picos R")
+            ax.set_title("Desempenho do detector vs. degradação do sinal")
+            ax.grid(alpha=0.25)
+            ax.legend()
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+            st.caption("Os restantes parâmetros são os actualmente definidos nas outras abas.")
+
 # ----------------------------- CARACTERÍSTICAS -----------------------
 with t_feat:
     st.subheader("Extracção de características")
@@ -676,6 +1041,7 @@ with t_feat:
     if not P("grupos_feat"):
         st.warning("Nenhum grupo seleccionado: foi usado o grupo 'Estatísticas temporais'.")
     st.caption(f"{len(colunas)} características por janela: " + ", ".join(colunas))
+    st.caption(f"Picos R detectados com: {P('metodo_picos')} (escolha na aba 🎯 Picos R).")
 
     n_lin = int(np.ceil(len(colunas) / 3))
     fig, axes = plt.subplots(n_lin, 3, figsize=(12, 2.6 * n_lin), squeeze=False)
@@ -908,6 +1274,13 @@ with t_exp:
         "metricas_teste": {k: (None if np.isnan(v) else float(v)) for k, v in met_te.items()},
         "metricas_validacao": {k: (None if np.isnan(v) else float(v)) for k, v in met_va.items()},
         "matriz_confusao_teste_[[TN,FP],[FN,TP]]": [[tn, fp], [fn, tp]],
+        "acertos_teste": [int(tn + tp), int(len(y_te))],
+        "deteccao_picos_R": {"algoritmo": metodo_p, "tolerancia_ms": int(tol_p * 1000),
+                             "VP": p_vp, "FP": p_fp, "FN": p_fn,
+                             "sensibilidade": None if np.isnan(sens_p) else float(sens_p),
+                             "vpp": None if np.isnan(vpp_p) else float(vpp_p)},
+        "versoes": versoes(),
+        "impressao_digital": {"dados": fp_dados, "previsoes_teste": fp_prev},
         "aviso": "Dados e rótulos sintéticos; métricas sem significado clínico.",
     }
     relatorio = classification_report(
